@@ -4,7 +4,10 @@
  * University of Illinois Open Source License
  *
  * Reads H5MD trajectory files produced by GROMACS 2026.0+ with the
- * gromacs_topology module extension.
+ * gromacs_topology module extension. A file without that module (for example
+ * from NAMD) is read as a trajectory only, like a DCD file: load the structure
+ * (PSF, PDB, ...) first, then add the file with
+ *   mol addfile file.h5md type h5md_gromacs
  *
  * Author: Diego E. B. Gomes - Auburn University, Alabama, AL - USA 
  * E-mail: dgomes@auburn.edu 
@@ -12,9 +15,11 @@
  *
  * File Format:
  *   H5MD (HDF5-based Molecular Data) with GROMACS topology extension
- *   - Positions in /particles/system/position/value[frames][atoms][3]
- *   - Topology in /h5md/modules/gromacs_topology/
- *   - Units: nm (converted to Angstroms)
+ *   - Positions in /particles/<group>/position/value[frames][atoms][3], with
+ *     <group> = "system" if present, else the first group that has positions
+ *   - Topology in /h5md/modules/gromacs_topology/ (optional)
+ *   - Units: from the "unit" attribute, nm or Angstrom (converted to Angstroms)
+ *   - Values may be stored as float16, float32 or float64; HDF5 converts them
  *
  * Features:
  *   - Reads atomic structure from GROMACS topology module
@@ -107,6 +112,13 @@ typedef struct {
 
     /* Optional data flags */
     int has_velocities;
+    int has_topology;                /* 0: trajectory only, no read_structure */
+
+    /* Group under /particles that holds the atoms, and the factors that take
+     * its stored lengths and velocities, and the box, to Angstrom */
+    char group[MAX_MOLTYPE_NAME];
+    float pos_scale, vel_scale, box_scale;
+    int box_rank;                    /* 3: box per frame; 1 or 2: one fixed box */
 
     /* Subtracted from residue_id: 1 for files from GROMACS versions that
      * stored each residue number plus one (see gromacs_adds_one_to_residue_ids) */
@@ -137,6 +149,33 @@ static void safe_strcpy(char *dest, const char *src, size_t dest_size) {
 static int h5_dataset_exists(hid_t loc_id, const char *name) {
     htri_t exists = H5Lexists(loc_id, name, H5P_DEFAULT);
     return (exists > 0) ? 1 : 0;
+}
+
+/* Name of the group under /particles that holds the atoms: "system" when it has
+ * positions, otherwise the first group (by name) that does. */
+static int h5_find_particles_group(hid_t file_id, char *name, size_t name_size) {
+    char path[MAX_NAME_LEN];
+    hid_t particles;
+    hsize_t i, n = 0;
+    int found = 0;
+    H5G_info_t info;
+
+    if (h5_dataset_exists(file_id, "/particles/system/position/value")) {
+        safe_strcpy(name, "system", name_size);
+        return H5MD_SUCCESS;
+    }
+    particles = H5Gopen(file_id, "/particles", H5P_DEFAULT);
+    if (particles < 0) return H5MD_ERROR;
+    if (H5Gget_info(particles, &info) >= 0) n = info.nlinks;
+    for (i = 0; i < n && !found; i++) {
+        ssize_t len = H5Lget_name_by_idx(particles, ".", H5_INDEX_NAME, H5_ITER_INC, i,
+                                         name, name_size, H5P_DEFAULT);
+        if (len < 0 || (size_t)len >= name_size) continue;
+        snprintf(path, sizeof path, "/particles/%s/position/value", name);
+        found = h5_dataset_exists(file_id, path);
+    }
+    H5Gclose(particles);
+    return found ? H5MD_SUCCESS : H5MD_ERROR;
 }
 
 /* Read HDF5 integer attribute */
@@ -201,6 +240,24 @@ static int h5_read_string_attribute(hid_t loc_id, const char *obj_name, const ch
 
     if (!ok) out[0] = '\0';
     return ok ? H5MD_SUCCESS : H5MD_ERROR;
+}
+
+/* Factor that takes a length (or a length per time) stored in dataset path to
+ * Angstrom, from its "unit" attribute: 1 for "Angstrom", "Angstrom ps-1" (NAMD),
+ * NM_TO_ANGSTROM for nm. A missing or other unit is read as nm, as GROMACS files
+ * always were. */
+static float h5_length_scale(hid_t file_id, const char *path) {
+    char unit[32];
+    const char *angstrom = "angstrom";
+    int i;
+
+    if (h5_read_string_attribute(file_id, path, "unit", unit, sizeof unit) != H5MD_SUCCESS)
+        return NM_TO_ANGSTROM;
+    if (strncmp(unit, "\xc3\x85", 2) == 0) return 1.0f;   /* the Angstrom sign */
+    for (i = 0; angstrom[i]; i++) {
+        if (tolower((unsigned char)unit[i]) != angstrom[i]) return NM_TO_ANGSTROM;
+    }
+    return 1.0f;
 }
 
 /* GROMACS 2026.0 to 2026.3, and the 2026 beta and release candidate, store
@@ -554,6 +611,7 @@ static void *open_h5md_gromacs_read(const char *filepath, const char *filetype, 
     hsize_t attr_dims[1];
     char **moltype_names = NULL;
     hvl_t *rdata = NULL;
+    char path[MAX_NAME_LEN];
     int i, total_atoms;
     (void)filetype;  /* Plugin API requires this parameter */
 
@@ -584,12 +642,22 @@ static void *open_h5md_gromacs_read(const char *filepath, const char *filetype, 
         return NULL;
     }
 
-    /* Verify H5MD structure - check for /h5md/modules/gromacs_topology */
-    if (!h5_dataset_exists(h5md->file_id, "/h5md/modules/gromacs_topology")) {
-        fprintf(stderr, "h5mdplugin_gromacs) File does not contain GROMACS topology module\n");
+    /* Find the atoms: /particles/system, or the first group with positions */
+    if (h5_find_particles_group(h5md->file_id, h5md->group, sizeof h5md->group) != H5MD_SUCCESS) {
+        fprintf(stderr, "h5mdplugin_gromacs) File has no /particles group with positions\n");
         H5Fclose(h5md->file_id);
         free(h5md);
         return NULL;
+    }
+
+    /* The GROMACS topology module is optional. Without it the file is read as
+     * a trajectory (no read_structure), on a structure loaded before. */
+    h5md->has_topology = h5_dataset_exists(h5md->file_id, "/h5md/modules/gromacs_topology");
+    if (!h5md->has_topology) {
+        fprintf(stderr, "h5mdplugin_gromacs) No GROMACS topology module in %s: reading the "
+                "trajectory only, from /particles/%s. Load the structure first.\n",
+                filepath, h5md->group);
+        goto trajectory;
     }
 
     /* Which GROMACS wrote the file decides how residue_id is read */
@@ -765,8 +833,10 @@ static void *open_h5md_gromacs_read(const char *filepath, const char *filetype, 
     h5md->natoms_file = total_atoms;
     h5md->natoms = total_atoms;
 
+trajectory:
     /* Open position dataset to get frame count */
-    position_group = H5Gopen(h5md->file_id, "/particles/system/position", H5P_DEFAULT);
+    snprintf(path, sizeof path, "/particles/%s/position", h5md->group);
+    position_group = H5Gopen(h5md->file_id, path, H5P_DEFAULT);
     if (position_group < 0) {
         fprintf(stderr, "h5mdplugin_gromacs) Error opening position group\n");
         goto error;
@@ -793,6 +863,12 @@ static void *open_h5md_gromacs_read(const char *filepath, const char *filetype, 
 
     h5md->nframes = (int)dims[0];
 
+    if (!h5md->has_topology) {
+        /* no topology: the file says how many atoms there are */
+        h5md->natoms_file = (int)dims[1];
+        h5md->natoms = (int)dims[1];
+    }
+
     /* The plugin reconstructs the full system from the topology and reads each
      * frame with a hyperslab sized natoms_file, so the counts must agree. */
     if ((int)dims[1] != h5md->natoms_file) {
@@ -806,22 +882,35 @@ static void *open_h5md_gromacs_read(const char *filepath, const char *filetype, 
     h5md->time_dataset = H5Dopen(position_group, "time", H5P_DEFAULT);
     H5Gclose(position_group);
 
+    /* Stored lengths are nm (GROMACS) or Angstrom (NAMD); HDF5 converts the
+     * stored type (float16, float32, float64) to float when reading */
+    snprintf(path, sizeof path, "/particles/%s/position/value", h5md->group);
+    h5md->pos_scale = h5_length_scale(h5md->file_id, path);
+
     /* Check for velocities */
-    h5md->has_velocities = h5_dataset_exists(h5md->file_id, "/particles/system/velocity/value");
+    snprintf(path, sizeof path, "/particles/%s/velocity/value", h5md->group);
+    h5md->has_velocities = h5_dataset_exists(h5md->file_id, path);
     if (h5md->has_velocities) {
-        hid_t vel_group = H5Gopen(h5md->file_id, "/particles/system/velocity", H5P_DEFAULT);
-        if (vel_group >= 0) {
-            h5md->velocity_dataset = H5Dopen(vel_group, "value", H5P_DEFAULT);
-            H5Gclose(vel_group);
-        }
+        h5md->velocity_dataset = H5Dopen(h5md->file_id, path, H5P_DEFAULT);
+        h5md->vel_scale = h5_length_scale(h5md->file_id, path);
     }
 
-    /* Check for box dimensions */
-    if (h5_dataset_exists(h5md->file_id, "/particles/system/box/edges/value")) {
-        hid_t box_group = H5Gopen(h5md->file_id, "/particles/system/box/edges", H5P_DEFAULT);
-        if (box_group >= 0) {
-            h5md->box_dataset = H5Dopen(box_group, "value", H5P_DEFAULT);
-            H5Gclose(box_group);
+    /* Check for box dimensions: edges/value is [frames][3][3] when it changes
+     * with time; a box that does not is the dataset edges, [3] or [3][3] */
+    snprintf(path, sizeof path, "/particles/%s/box/edges/value", h5md->group);
+    h5md->box_dataset = H5Dopen(h5md->file_id, path, H5P_DEFAULT);
+    if (h5md->box_dataset < 0) {
+        snprintf(path, sizeof path, "/particles/%s/box/edges", h5md->group);
+        h5md->box_dataset = H5Dopen(h5md->file_id, path, H5P_DEFAULT);
+    }
+    if (h5md->box_dataset >= 0) {
+        hid_t box_space = H5Dget_space(h5md->box_dataset);
+        h5md->box_rank = H5Sget_simple_extent_ndims(box_space);
+        H5Sclose(box_space);
+        h5md->box_scale = h5_length_scale(h5md->file_id, path);
+        if (h5md->box_rank < 1 || h5md->box_rank > 3) {
+            H5Dclose(h5md->box_dataset);
+            h5md->box_dataset = -1;
         }
     }
 
@@ -864,6 +953,9 @@ static int read_h5md_gromacs_structure(void *mydata, int *optflags, molfile_atom
     int moltype_idx, mol_copy, atom_idx;
     int renumber_max;
     long long max_resid = 0, next_resid;
+
+    /* Without the topology module the structure comes from another file */
+    if (!h5md->has_topology) return MOLFILE_NOSTRUCTUREDATA;
 
     /* Set optional flags - we provide mass, charge, and atomic number */
     *optflags = MOLFILE_MASS | MOLFILE_CHARGE | MOLFILE_ATOMICNUMBER;
@@ -984,11 +1076,11 @@ static int read_h5md_gromacs_timestep(void *mydata, int natoms, molfile_timestep
         return MOLFILE_ERROR;
     }
 
-    /* Convert units: nm to Angstroms and copy to VMD format */
+    /* Convert units (nm or Angstrom) to Angstroms and copy to VMD format */
     for (i = 0; i < h5md->natoms_file; i++) {
-        ts->coords[3 * i + 0] = temp_coords[3 * i + 0] * NM_TO_ANGSTROM;
-        ts->coords[3 * i + 1] = temp_coords[3 * i + 1] * NM_TO_ANGSTROM;
-        ts->coords[3 * i + 2] = temp_coords[3 * i + 2] * NM_TO_ANGSTROM;
+        ts->coords[3 * i + 0] = temp_coords[3 * i + 0] * h5md->pos_scale;
+        ts->coords[3 * i + 1] = temp_coords[3 * i + 1] * h5md->pos_scale;
+        ts->coords[3 * i + 2] = temp_coords[3 * i + 2] * h5md->pos_scale;
     }
 
     free(temp_coords);
@@ -1005,11 +1097,11 @@ static int read_h5md_gromacs_timestep(void *mydata, int natoms, molfile_timestep
             mem_space = H5Screate_simple(2, mem_dims, NULL);
 
             if (H5Dread(h5md->velocity_dataset, H5T_NATIVE_FLOAT, mem_space, file_space, H5P_DEFAULT, temp_vels) >= 0) {
-                /* Convert (nm/ps -> Angstrom/ps) and copy velocities */
+                /* Convert (nm/ps or Angstrom/ps -> Angstrom/ps) and copy velocities */
                 for (i = 0; i < h5md->natoms_file; i++) {
-                    ts->velocities[3 * i + 0] = temp_vels[3 * i + 0] * NM_TO_ANGSTROM;
-                    ts->velocities[3 * i + 1] = temp_vels[3 * i + 1] * NM_TO_ANGSTROM;
-                    ts->velocities[3 * i + 2] = temp_vels[3 * i + 2] * NM_TO_ANGSTROM;
+                    ts->velocities[3 * i + 0] = temp_vels[3 * i + 0] * h5md->vel_scale;
+                    ts->velocities[3 * i + 1] = temp_vels[3 * i + 1] * h5md->vel_scale;
+                    ts->velocities[3 * i + 2] = temp_vels[3 * i + 2] * h5md->vel_scale;
                 }
             }
 
@@ -1021,17 +1113,26 @@ static int read_h5md_gromacs_timestep(void *mydata, int natoms, molfile_timestep
 
     /* Read box dimensions if available */
     if (h5md->box_dataset >= 0) {
-        float box[9];  /* 3x3 matrix */
+        float box[9] = {0};  /* 3x3 matrix */
         hsize_t box_start[3] = {h5md->current_frame, 0, 0};
         hsize_t box_count[3] = {1, 3, 3};
-
-        file_space = H5Dget_space(h5md->box_dataset);
-        H5Sselect_hyperslab(file_space, H5S_SELECT_SET, box_start, NULL, box_count, NULL);
-
         hsize_t box_dims[2] = {3, 3};
-        mem_space = H5Screate_simple(2, box_dims, NULL);
+        int box_per_frame = (h5md->box_rank == 3);
+
+        if (box_per_frame) {
+            file_space = H5Dget_space(h5md->box_dataset);
+            H5Sselect_hyperslab(file_space, H5S_SELECT_SET, box_start, NULL, box_count, NULL);
+            mem_space = H5Screate_simple(2, box_dims, NULL);
+        } else {
+            file_space = mem_space = H5S_ALL;  /* one box for every frame */
+        }
 
         if (H5Dread(h5md->box_dataset, H5T_NATIVE_FLOAT, mem_space, file_space, H5P_DEFAULT, box) >= 0) {
+            if (h5md->box_rank == 1) {  /* edge lengths of an orthogonal box */
+                box[8] = box[2];
+                box[4] = box[1];
+                box[1] = box[2] = 0;
+            }
             /* box is a row-major 3x3 matrix whose rows are the cell vectors
              * a, b, c (GROMACS triclinic convention). Derive VMD's A/B/C lengths
              * and alpha/beta/gamma angles so non-orthogonal boxes are correct. */
@@ -1039,16 +1140,18 @@ static int read_h5md_gromacs_timestep(void *mydata, int natoms, molfile_timestep
             double b[3] = { box[3], box[4], box[5] };
             double c[3] = { box[6], box[7], box[8] };
 
-            ts->A = (float)(sqrt(a[0]*a[0] + a[1]*a[1] + a[2]*a[2]) * NM_TO_ANGSTROM);
-            ts->B = (float)(sqrt(b[0]*b[0] + b[1]*b[1] + b[2]*b[2]) * NM_TO_ANGSTROM);
-            ts->C = (float)(sqrt(c[0]*c[0] + c[1]*c[1] + c[2]*c[2]) * NM_TO_ANGSTROM);
+            ts->A = (float)(sqrt(a[0]*a[0] + a[1]*a[1] + a[2]*a[2]) * h5md->box_scale);
+            ts->B = (float)(sqrt(b[0]*b[0] + b[1]*b[1] + b[2]*b[2]) * h5md->box_scale);
+            ts->C = (float)(sqrt(c[0]*c[0] + c[1]*c[1] + c[2]*c[2]) * h5md->box_scale);
             ts->alpha = (float)vec_angle_deg(b, c);  /* angle between b and c */
             ts->beta  = (float)vec_angle_deg(a, c);  /* angle between a and c */
             ts->gamma = (float)vec_angle_deg(a, b);  /* angle between a and b */
         }
 
-        H5Sclose(mem_space);
-        H5Sclose(file_space);
+        if (box_per_frame) {
+            H5Sclose(mem_space);
+            H5Sclose(file_space);
+        }
     }
 
     /* Read physical time */
@@ -1099,6 +1202,10 @@ static int read_h5md_gromacs_bonds(void *mydata, int *nbonds, int **fromptr, int
     *bondtype = NULL;
     *nbondtypes = 0;
     *bondtypename = NULL;
+
+    /* Bonds are indexed in the atom order of the topology; without it the
+     * structure file gives them */
+    if (!h5md->has_topology) return MOLFILE_SUCCESS;
 
     /* Check if /connectivity/bonds dataset exists */
     if (!h5_dataset_exists(h5md->file_id, "/connectivity/bonds")) {

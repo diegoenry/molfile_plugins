@@ -25,6 +25,21 @@ The modules gromacs.mdwn and gromacs_topology.mdwn are not official GROMACS file
 # Residue numbers
 VMD shows the residue numbers GROMACS uses, as in a `.gro` file: molecules with more than one residue (proteins) keep their topology numbers, and water, ions and other single-residue molecules are numbered on from the highest of those. GROMACS 2026.0 to 2026.3 store each residue number plus one in the file; the plugin corrects that, using the GROMACS version recorded in the file. GROMACS 2026.4 and later store them as they are.
 
+# H5MD files without the GROMACS topology module (NAMD and others)
+A file without `/h5md/modules/gromacs_topology` is read as a trajectory only, like a DCD file: the plugin gives no structure, so load one first (for NAMD, the PSF) and add the H5MD file to it:
+
+```
+mol new system.psf type psf waitfor all
+mol addfile out.h5md type h5md_gromacs waitfor all
+```
+
+* The atoms are read from `/particles/system` if it has positions, otherwise from the first group under `/particles` that has them (for example the group of a NAMD selection file). The group used is printed when it is read.
+* Lengths and velocities are converted to Angstrom from the `unit` attribute (`nm` for GROMACS, `Angstrom` and `Angstrom ps-1` for NAMD; a missing unit is taken as nm).
+* Values stored as float16, float32 or float64, and with HDF5 filters such as scale-offset or gzip, are converted to float on reading.
+* The box is read from `box/edges/value` for every frame, or from a fixed `box/edges` ([3] or [3][3]).
+* The number of atoms in the structure must equal the number in the file; load the matching structure for a selection file.
+* Forces are not read.
+
 # Plugin build instructions tested for MacOSX Sequoia 15.7.3
 
 #  Build Dependencies                                                                                                                                                                                          
